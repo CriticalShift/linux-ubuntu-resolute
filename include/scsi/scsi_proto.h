@@ -232,9 +232,7 @@ enum sam_status {
 #define MISCOMPARE_VERIFY_ASC		0x1d
 #define INVALID_OPCODE			0x20
 #define LBA_OUT_OF_RANGE		0x21
-#define INVALID_FIELD_IN_CDB		0x24
 #define INVALID_FIELD_IN_PARAM_LIST	0x26
-#define WRITE_PROTECTED			0x27
 #define UA_READY_ASC			0x28
 #define UA_RESET_ASC			0x29
 #define UA_CHANGED_ASC			0x2a
