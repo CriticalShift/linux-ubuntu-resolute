@@ -317,7 +317,7 @@ static int profile_af_perm(struct aa_profile *profile,
 					 type, protocol, &p, &ad->info);
 		return aa_do_perms(profile, rules->policy, state, request, p,
 				   ad);
-	} /* else */
+	} /* else - profile_unconfined() handled by compatibility path */
 
 	return aa_profile_af_compat_perm(profile, ad, request, family, type);
 }
