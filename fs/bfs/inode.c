@@ -173,23 +173,26 @@ static int bfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 static int bfs_sync_inode_metadata(struct inode *inode,
 				   struct writeback_control *wbc)
 {
-	int err = 0;
-	struct bfs_inode *di;
+	struct super_block *sb = inode->i_sb;
+	u16 ino = (u16)inode->i_ino;
 	struct buffer_head *bh;
 
-	di = find_inode(inode->i_sb, (u16)inode->i_ino, &bh);
-	if (IS_ERR(di))
-		return PTR_ERR(di);
+	if ((ino < BFS_ROOT_INO) || (ino > BFS_SB(sb)->si_lasti))
+		return -EIO;
 
-	sync_dirty_buffer(bh);
-	if (buffer_write_io_error(bh)) {
-		err = -EIO;
-		goto out;
+	ino -= BFS_ROOT_INO;
+
+	/* A block that isn't cached is neither dirty nor under writeback. */
+	bh = sb_find_get_block_nonatomic(sb, 1 + ino / BFS_INODES_PER_BLOCK);
+	if (bh) {
+		sync_dirty_buffer(bh);
+		if (buffer_write_io_error(bh)) {
+			brelse(bh);
+			return -EIO;
+		}
+		brelse(bh);
 	}
-	err = mmb_sync(&BFS_I(inode)->i_metadata_bhs);
-out:
-	brelse(bh);
-	return err;
+	return mmb_sync(&BFS_I(inode)->i_metadata_bhs);
 }
 
 static void bfs_evict_inode(struct inode *inode)
