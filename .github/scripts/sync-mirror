@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# Copy new Ubuntu kernel tags, and master, from Launchpad to the GitHub mirror.
+#
+#   sync-mirror --upstream URL --mirror URL [--dry-run]
+#
+# Only `Ubuntu-*` tags and `master` are synced. The sync adds refs and never
+# deletes, never forces and never uses `push --mirror`:
+#   - a new tag is pushed;
+#   - a tag the mirror has with another SHA fails the run (the tag is not
+#     pushed; the other new tags still are);
+#   - a master that is not a fast-forward fails the run (not pushed).
+# A new tag is fetched from upstream with the mirror's newest tag of the same
+# series as the negotiation tip, so only the difference is transferred: the
+# series is ${tag%-*}; when the mirror has no tag of it, the newest tag with
+# the same upstream version (the N.N.N before the last '-'); when there is
+# none, the tag is skipped with a warning, to be synced by hand.
+#
+# All the work happens in a temporary bare repo.
+# Environment: SYNC_FETCH_TIMEOUT (default 30m), SYNC_RETRY_SLEEP (seconds per
+# retry step, default 20).
+set -euo pipefail
+
+upstream='' mirror='' dry_run=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --upstream) upstream=${2:?--upstream needs a URL}; shift 2 ;;
+    --mirror) mirror=${2:?--mirror needs a URL}; shift 2 ;;
+    --dry-run) dry_run=1; shift ;;
+    *) echo "usage: $0 --upstream URL --mirror URL [--dry-run]" >&2; exit 2 ;;
+  esac
+done
+[ -n "$upstream" ] && [ -n "$mirror" ] || { echo "usage: $0 --upstream URL --mirror URL [--dry-run]" >&2; exit 2; }
+
+summary() {
+  echo "$*"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "$*" >> "$GITHUB_STEP_SUMMARY"; fi
+}
+warn() { echo "::warning::$*"; summary "$*"; }
+err() {
+  echo "::error::$*" >&2
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "ERROR: $*" >> "$GITHUB_STEP_SUMMARY"; fi
+}
+
+retry() {
+  local n
+  for n in 1 2 3; do
+    "$@" && return 0
+    [ "$n" -lt 3 ] || break
+    echo "failed (attempt $n/3), retrying" >&2
+    sleep $((n * ${SYNC_RETRY_SLEEP:-20}))
+  done
+  return 1
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+repo=$tmp/repo.git
+git init -q --bare "$repo"
+
+# shellcheck disable=SC2329  # called through retry
+ls_tags() { git ls-remote --tags --refs "$1" 'refs/tags/Ubuntu-*' > "$2"; }
+# shellcheck disable=SC2329
+ls_master() { git ls-remote "$1" refs/heads/master > "$2"; }
+
+declare -A up_tags=() mir_tags=()
+read_tags() { # file, array name
+  local -n arr=$2
+  local sha ref
+  while read -r sha ref; do
+    # shellcheck disable=SC2034  # arr is a nameref to the caller's array
+    [ -z "$sha" ] || arr["${ref#refs/tags/}"]=$sha
+  done < "$1"
+}
+
+retry ls_tags "$upstream" "$tmp/up.tags" || { err "cannot list the upstream tags"; exit 1; }
+retry ls_tags "$mirror" "$tmp/mir.tags" || { err "cannot list the mirror's tags"; exit 1; }
+retry ls_master "$upstream" "$tmp/up.master" || { err "cannot list the upstream master"; exit 1; }
+retry ls_master "$mirror" "$tmp/mir.master" || { err "cannot list the mirror's master"; exit 1; }
+read_tags "$tmp/up.tags" up_tags
+read_tags "$tmp/mir.tags" mir_tags
+[ "${#up_tags[@]}" -gt 0 ] || { err "upstream lists no Ubuntu-* tags"; exit 1; }
+up_master=$(cut -f1 "$tmp/up.master")
+mir_master=$(cut -f1 "$tmp/mir.master")
+
+failed=0
+new=() moved=()
+while read -r t; do
+  if [ -z "${mir_tags[$t]:-}" ]; then
+    new+=("$t")
+  elif [ "${mir_tags[$t]}" != "${up_tags[$t]}" ]; then
+    moved+=("$t")
+  fi
+done < <(printf '%s\n' "${!up_tags[@]}" | sort -V)
+
+for t in "${moved[@]}"; do
+  err "tag $t moved: mirror ${mir_tags[$t]}, upstream ${up_tags[$t]}; it is not pushed"
+  failed=1
+done
+
+# The newest mirror tag matching a shell pattern ("$1" is the pattern prefix
+# kept literal, "$2" the suffix glob).
+newest_mirror_tag() {
+  local n
+  for n in "${!mir_tags[@]}"; do
+    [[ $n == "$1"$2 ]] && printf '%s\n' "$n"
+  done | sort -V | tail -1 || true
+}
+
+pick=() skipped=()
+declare -A tip_of=()
+for t in "${new[@]}"; do
+  series=${t%-*}
+  tip=$(newest_mirror_tag "$series-" '*')
+  if [ -z "$tip" ]; then
+    ver=${series##*-}
+    case $ver in
+      [0-9]*.[0-9]*.[0-9]*) tip=$(newest_mirror_tag "Ubuntu-$ver-" '[0-9]*') ;;
+    esac
+  fi
+  if [ -z "$tip" ]; then
+    skipped+=("$t")
+    continue
+  fi
+  pick+=("$t")
+  tip_of[$t]=$tip
+  summary "new tag: $t (tip refs/tags/$tip)"
+done
+for t in "${skipped[@]}"; do
+  warn "skipped (sync by hand): $t"
+done
+
+master_moves=0
+if [ -n "$up_master" ] && [ "$up_master" != "$mir_master" ]; then master_moves=1; fi
+if [ "${#pick[@]}" -eq 0 ] && [ "$master_moves" -eq 0 ]; then
+  summary "nothing to sync"
+  exit "$failed"
+fi
+
+# Depth-1 copies of the tips from the mirror: all the negotiation needs.
+tag_tips=()
+for t in "${pick[@]}"; do tag_tips+=("${tip_of[$t]}"); done
+if [ "${#tag_tips[@]}" -gt 0 ]; then
+  mapfile -t tag_tips < <(printf '%s\n' "${tag_tips[@]}" | sort -u)
+fi
+# shellcheck disable=SC2329
+fetch_tips() {
+  local specs=() t
+  for t in "${tag_tips[@]}"; do specs+=("refs/tags/$t:refs/tags/$t"); done
+  git -C "$repo" fetch -q --depth 1 --no-tags "$mirror" "${specs[@]}"
+}
+if [ "${#tag_tips[@]}" -gt 0 ]; then
+  retry fetch_tips || { err "cannot fetch the negotiation tips from the mirror"; exit 1; }
+fi
+if [ "$master_moves" -eq 1 ] && [ -n "$mir_master" ]; then
+  retry git -C "$repo" fetch -q --depth 1 --no-tags "$mirror" refs/heads/master:refs/mirror/master \
+    || { err "cannot fetch the mirror's master"; exit 1; }
+fi
+
+# fetch_upstream NEGOTIATION_TIP... -- REFSPEC...: with a 30 minute limit; a
+# timeout fails the run.
+fetch_upstream() {
+  local negs=() specs=() n rc
+  while [ "$1" != -- ]; do negs+=("--negotiation-tip=$1"); shift; done
+  shift
+  specs=("$@")
+  for n in 1 2 3; do
+    rc=0
+    timeout "${SYNC_FETCH_TIMEOUT:-30m}" git -C "$repo" fetch -q --no-tags "${negs[@]}" "$upstream" "${specs[@]}" || rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    [ "$rc" -ne 124 ] || { err "the upstream fetch timed out after ${SYNC_FETCH_TIMEOUT:-30m}"; exit 1; }
+    [ "$n" -lt 3 ] || break
+    echo "upstream fetch failed (attempt $n/3), retrying" >&2
+    sleep $((n * ${SYNC_RETRY_SLEEP:-20}))
+  done
+  err "the upstream fetch failed"
+  exit 1
+}
+
+refspecs=()
+if [ "${#pick[@]}" -gt 0 ]; then
+  negs=() specs=()
+  for t in "${tag_tips[@]}"; do negs+=("refs/tags/$t"); done
+  for t in "${pick[@]}"; do specs+=("refs/tags/$t:refs/tags/$t"); done
+  fetch_upstream "${negs[@]}" -- "${specs[@]}"
+  for t in "${pick[@]}"; do
+    [ "$(git -C "$repo" rev-parse "refs/tags/$t")" = "${up_tags[$t]}" ] \
+      || { err "fetched $t is not ${up_tags[$t]}"; exit 1; }
+    refspecs+=("refs/tags/$t:refs/tags/$t")
+  done
+fi
+
+if [ "$master_moves" -eq 1 ]; then
+  negs=()
+  [ -z "$mir_master" ] || negs+=(refs/mirror/master)
+  fetch_upstream "${negs[@]}" -- refs/heads/master:refs/upstream/master
+  if [ -n "$mir_master" ] && ! git -C "$repo" merge-base --is-ancestor "$mir_master" "$up_master"; then
+    err "master is not a fast-forward (mirror $mir_master, upstream $up_master); it is not pushed"
+    failed=1
+  else
+    refspecs+=(refs/upstream/master:refs/heads/master)
+  fi
+fi
+
+if [ "${#refspecs[@]}" -eq 0 ]; then
+  summary "nothing to push"
+  exit "$failed"
+fi
+
+push_opts=()
+[ "$dry_run" -eq 0 ] || push_opts+=(--dry-run)
+if git -C "$repo" push "${push_opts[@]}" "$mirror" "${refspecs[@]}"; then
+  for r in "${refspecs[@]}"; do
+    if [ "$dry_run" -eq 1 ]; then summary "would push ${r#*:}"; else summary "pushed ${r#*:}"; fi
+  done
+else
+  err "the push was refused or failed"
+  failed=1
+fi
+exit "$failed"

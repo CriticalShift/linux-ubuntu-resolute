@@ -1,0 +1,48 @@
+name: Sync
+
+# Copies new Ubuntu-* tags, and master, from Launchpad to this repo every day.
+# It only adds refs: it never deletes or force-pushes one (sync-mirror).
+# Canonical copy: kernel/mirror/ in CriticalShift/shield-ubuntu.
+
+run-name: ${{ inputs.dry_run && 'Sync (dry run)' || 'Sync' }}
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'List what would be pushed and push nothing'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-mirror
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://git.launchpad.net/~ubuntu-kernel/ubuntu/+source/linux/+git/resolute
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout the ci branch
+        uses: actions/checkout@v5
+        with:
+          ref: ci
+          persist-credentials: false
+
+      - name: Sync tags and master
+        env:
+          MIRROR_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=()
+          if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
+          .github/scripts/sync-mirror --upstream "$UPSTREAM" --mirror "$MIRROR_URL" "${args[@]}"
